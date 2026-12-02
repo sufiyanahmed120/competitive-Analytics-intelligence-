@@ -61,3 +61,62 @@ export const ReportSchema = z.object({
   keyword_opportunities: z.array(z.string()).describe("Search keywords/phrases the target should rank for"),
   overall_position: z.enum(["leader", "challenger", "follower", "niche"]),
 });
+
+// ---------- Doctor mode: one doctor compared with rival doctors in the chosen area ----------
+const DoctorScores = z.object({
+  reputation: z.number().describe("1-10, standing in the area"),
+  credentials: z.number().describe("1-10, qualifications and experience"),
+  patient_reviews: z.number().describe("1-10, rating and review sentiment"),
+  online_presence: z.number().describe("1-10, listings, website, social, booking platforms"),
+  accessibility: z.number().describe("1-10, location, timings, online booking, teleconsult"),
+  value_for_money: z.number().describe("1-10, fee vs what patients get"),
+});
+
+const Doctor = z.object({
+  name: z.string(),
+  specialty: z.string(),
+  qualifications: z.string().nullable().describe("e.g. 'MBBS, MD (Cardiology)', null if unknown"),
+  experience_years: z.number().nullable(),
+  clinic: z.string().describe("Clinic / hospital name, or 'Unknown'"),
+  location: z.string(),
+  profile_url: z.string().nullable().describe("Best public profile or website link"),
+  consultation_fee: z.string().nullable().describe("With currency, e.g. '₹800' or '£150'"),
+  rating: z.number().nullable().describe("Average public rating out of 5, null if unknown"),
+  review_count: z.string().nullable().describe("e.g. '450+ Practo reviews'"),
+  platforms: z.array(z.string()).describe("Where they are listed, e.g. Practo, Google, Doctify"),
+  patient_praise: z.array(z.string()),
+  patient_complaints: z.array(z.string()),
+  strengths: z.array(z.string()),
+  weaknesses: z.array(z.string()),
+  scores: DoctorScores,
+});
+
+export const DoctorReportSchema = z.object({
+  executive_summary: z.string().describe("4-6 sentences: where this doctor stands against rivals in the area"),
+  specialty: z.string(),
+  area: z.string().describe("The area that was covered"),
+  target: Doctor,
+  competitors: z.array(Doctor.extend({
+    threat_level: Level,
+    threat_reason: z.string(),
+  })),
+  ranking: z.array(z.object({
+    name: z.string(),
+    is_target: z.boolean().describe("true only for the target doctor"),
+    clinic: z.string().nullable(),
+    rating: z.number().nullable().describe("Out of 5, null if unknown"),
+    review_count: z.string().nullable(),
+    experience_years: z.number().nullable(),
+    consultation_fee: z.string().nullable(),
+    reason: z.string().describe("One short sentence: why this doctor sits at this position"),
+  })).describe("20-25 doctors of this specialty in the area, target included, from strongest to weakest"),
+  recommendations: z.array(z.object({
+    title: z.string(),
+    detail: z.string(),
+    priority: Level,
+    timeframe: z.enum(["0-30 days", "1-3 months", "3-6 months", "6-12 months"]),
+    channel: z.string().describe("e.g. Google profile, Practo, Reviews, Website, Referrals"),
+    counters: z.string().nullable().describe("Which rival doctor this move beats, if any"),
+  })),
+  overall_position: z.enum(["leader", "challenger", "follower", "niche"]),
+});

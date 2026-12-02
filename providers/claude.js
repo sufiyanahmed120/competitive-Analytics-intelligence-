@@ -1,5 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
-import { RESEARCH_SYSTEM, FORMAT_SYSTEM, REPORT_JSON_SCHEMA, researchPrompt, reportPrompt, parseReport } from "./shared.js";
+import { researchPrompt, reportPrompt, parseReport } from "./shared.js";
 
 const MODEL = process.env.CLAUDE_MODEL || "claude-opus-5";
 // Server key (local/private deployments). Visitors can also send their own key per request.
@@ -29,8 +29,9 @@ async function withRetry(fn, send) {
   throw lastErr;
 }
 
-async function researchOnce(ai, brief, useSearch, send, signal) {
-  const messages = [{ role: "user", content: researchPrompt(brief, useSearch, MAX_SEARCHES) }];
+// `mode` (from MODES in shared.js) supplies the prompts and report schema for this analysis type.
+async function researchOnce(ai, mode, brief, useSearch, send, signal, webContext) {
+  const messages = [{ role: "user", content: researchPrompt(brief, useSearch, MAX_SEARCHES, webContext) }];
 
   const sources = new Map();
   let searches = 0;
@@ -44,7 +45,7 @@ async function researchOnce(ai, brief, useSearch, send, signal) {
       betas: ["server-side-fallback-2026-07-01"],
       fallbacks: "default",
       output_config: { effort: "medium" },
-      system: RESEARCH_SYSTEM,
+      system: mode.researchSystem,
       messages,
       ...(useSearch && { tools: [{ type: "web_search_20260209", name: "web_search", max_uses: MAX_SEARCHES }] }),
     }, { signal });
@@ -84,41 +85,46 @@ async function researchOnce(ai, brief, useSearch, send, signal) {
   return { notesText, sources, searches };
 }
 
-async function research(ai, brief, send, signal) {
+async function research(ai, mode, brief, send, signal, web) {
+  // Search already done (Tavily): just write notes from those results.
+  if (web) {
+    const found = await withRetry(() => researchOnce(ai, mode, brief, false, send, signal, web.context), send);
+    return { ...found, sources: web.sources, searches: web.searches, liveSearch: true };
+  }
   try {
-    const found = await withRetry(() => researchOnce(ai, brief, true, send, signal), send);
+    const found = await withRetry(() => researchOnce(ai, mode, brief, true, send, signal), send);
     return { ...found, liveSearch: true };
   } catch (err) {
     // Web search can be switched off for an organization in the Claude Console; plain calls still work.
     if (!(err instanceof Anthropic.BadRequestError && /web.?search/i.test(err.message))) throw err;
     console.warn("Claude web search unavailable. Falling back to model knowledge:", err.message);
     send({ type: "progress", message: "⚠ Web search isn't enabled for this Claude key — continuing with Claude's own knowledge (not live-verified)." });
-    const found = await withRetry(() => researchOnce(ai, brief, false, send, signal), send);
+    const found = await withRetry(() => researchOnce(ai, mode, brief, false, send, signal), send);
     return { ...found, liveSearch: false };
   }
 }
 
 // The report schema is too large for strict structured outputs (grammar size limit),
 // so the schema goes in the prompt and the JSON is validated with Zod afterwards.
-async function buildReportOnce(ai, brief, notesText, sourceList, signal) {
+async function buildReportOnce(ai, mode, brief, notesText, sourceList, signal) {
   const response = await ai.messages.stream({
     model: MODEL,
     max_tokens: 32000,
     // Formatting existing notes needs little reasoning; keeps this step fast.
     output_config: { effort: "low" },
-    system: `${FORMAT_SYSTEM}\n\nRespond with ONLY a single JSON object (no markdown fences, no commentary) that matches this JSON Schema exactly:\n${REPORT_JSON_SCHEMA}`,
+    system: `${mode.formatSystem}\n\nRespond with ONLY a single JSON object (no markdown fences, no commentary) that matches this JSON Schema exactly:\n${mode.jsonString}`,
     messages: [{ role: "user", content: reportPrompt(brief, notesText, sourceList) }],
   }, { signal }).finalMessage();
   if (response.stop_reason === "refusal") throw new Error("Claude declined to build this report.");
 
   const text = response.content.filter((b) => b.type === "text").map((b) => b.text).join("");
-  const report = parseReport(text);
+  const report = parseReport(text, mode.schema);
   if (!report) console.warn("Claude report unusable, stop_reason:", response.stop_reason);
   return report;
 }
 
-const buildReport = (ai, brief, notesText, sourceList, send, signal) =>
-  withRetry(() => buildReportOnce(ai, brief, notesText, sourceList, signal), send);
+const buildReport = (ai, mode, brief, notesText, sourceList, send, signal) =>
+  withRetry(() => buildReportOnce(ai, mode, brief, notesText, sourceList, signal), send);
 
 function describeError(err) {
   if (err instanceof Anthropic.AuthenticationError) return "Invalid Anthropic API key";
@@ -140,8 +146,8 @@ export function createClaude(userKey) {
   return {
     ...claudeInfo,
     usesVisitorKey: Boolean(userKey),
-    research: (brief, send, signal) => research(ai, brief, send, signal),
-    buildReport: (brief, notesText, sourceList, send, signal) => buildReport(ai, brief, notesText, sourceList, send, signal),
+    research: (mode, brief, send, signal, web) => research(ai, mode, brief, send, signal, web),
+    buildReport: (mode, brief, notesText, sourceList, send, signal) => buildReport(ai, mode, brief, notesText, sourceList, send, signal),
     describeError,
     isAbort: (err) => err instanceof Anthropic.APIUserAbortError,
   };

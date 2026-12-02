@@ -1,5 +1,5 @@
 import { GoogleGenAI, ApiError, ThinkingLevel } from "@google/genai";
-import { RESEARCH_SYSTEM, FORMAT_SYSTEM, REPORT_JSON_OBJECT, researchPrompt, reportPrompt, parseReport } from "./shared.js";
+import { researchPrompt, reportPrompt, parseReport } from "./shared.js";
 
 const MODEL = process.env.GEMINI_MODEL || "gemini-flash-latest";
 // Server key (local/private deployments). Visitors can also send their own key per request.
@@ -28,12 +28,13 @@ async function withRetry(fn, send) {
   throw lastErr;
 }
 
-async function researchOnce(ai, brief, useSearch, send, signal) {
+// `mode` (from MODES in shared.js) supplies the prompts and report schema for this analysis type.
+async function researchOnce(ai, mode, brief, useSearch, send, signal, webContext) {
   const stream = await ai.models.generateContentStream({
     model: MODEL,
-    contents: researchPrompt(brief, useSearch),
+    contents: researchPrompt(brief, useSearch, undefined, webContext),
     config: {
-      systemInstruction: RESEARCH_SYSTEM,
+      systemInstruction: mode.researchSystem,
       ...(useSearch && { tools: [{ googleSearch: {} }] }),
       maxOutputTokens: 16000,
       abortSignal: signal,
@@ -67,40 +68,46 @@ async function researchOnce(ai, brief, useSearch, send, signal) {
   return { notesText, sources, searches: queries.size };
 }
 
-async function research(ai, brief, send, signal) {
+async function research(ai, mode, brief, send, signal, web) {
+  // Search already done (Tavily): just write notes from those results.
+  if (web) {
+    const found = await withRetry(() => researchOnce(ai, mode, brief, false, send, signal, web.context), send);
+    return { ...found, sources: web.sources, searches: web.searches, liveSearch: true };
+  }
   try {
-    const found = await withRetry(() => researchOnce(ai, brief, true, send, signal), send);
+    const found = await withRetry(() => researchOnce(ai, mode, brief, true, send, signal), send);
     return { ...found, liveSearch: true };
   } catch (err) {
     // 429 on a grounded request usually means this key has no Google Search quota; plain calls still work.
     if (!(err instanceof ApiError && err.status === 429)) throw err;
     console.warn("Gemini Google Search rejected (429). Falling back to model knowledge:", err.message);
     send({ type: "progress", message: "⚠ Google Search isn't enabled for this Gemini key — continuing with Gemini's own knowledge (not live-verified)." });
-    const found = await withRetry(() => researchOnce(ai, brief, false, send, signal), send);
+    const found = await withRetry(() => researchOnce(ai, mode, brief, false, send, signal), send);
     return { ...found, liveSearch: false };
   }
 }
 
-async function buildReportOnce(ai, brief, notesText, sourceList, signal) {
+async function buildReportOnce(ai, mode, brief, notesText, sourceList, signal) {
   const response = await ai.models.generateContent({
     model: MODEL,
     contents: reportPrompt(brief, notesText, sourceList),
     config: {
-      systemInstruction: FORMAT_SYSTEM,
+      systemInstruction: mode.formatSystem,
       responseMimeType: "application/json",
-      responseJsonSchema: REPORT_JSON_OBJECT,
-      maxOutputTokens: 16000,
+      responseJsonSchema: mode.jsonObject,
+      // Doctor reports rank up to 25 doctors, so leave room beyond the business report's size.
+      maxOutputTokens: 32000,
       // Formatting existing notes needs little reasoning; keeps this step fast.
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       abortSignal: signal,
       httpOptions: { timeout: REPORT_TIMEOUT_MS },
     },
   });
-  return response.text ? parseReport(response.text) : null;
+  return response.text ? parseReport(response.text, mode.schema) : null;
 }
 
-const buildReport = (ai, brief, notesText, sourceList, send, signal) =>
-  withRetry(() => buildReportOnce(ai, brief, notesText, sourceList, signal), send);
+const buildReport = (ai, mode, brief, notesText, sourceList, send, signal) =>
+  withRetry(() => buildReportOnce(ai, mode, brief, notesText, sourceList, signal), send);
 
 function describeError(err) {
   if (err instanceof ApiError) {
@@ -125,8 +132,8 @@ export function createGemini(userKey) {
   return {
     ...geminiInfo,
     usesVisitorKey: Boolean(userKey),
-    research: (brief, send, signal) => research(ai, brief, send, signal),
-    buildReport: (brief, notesText, sourceList, send, signal) => buildReport(ai, brief, notesText, sourceList, send, signal),
+    research: (mode, brief, send, signal, web) => research(ai, mode, brief, send, signal, web),
+    buildReport: (mode, brief, notesText, sourceList, send, signal) => buildReport(ai, mode, brief, notesText, sourceList, send, signal),
     describeError,
     isAbort: (err) => err?.name === "AbortError",
   };
